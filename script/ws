@@ -1,219 +1,286 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 
 import sys
 import time
-import yaml
-import signal
 import select
-import getopt
+import signal
 import socket
+import getopt
 import threading
+
+LISTENING_ADDR = '0.0.0.0'
+
+if sys.argv[1:]:
+    LISTENING_PORTS = [int(port) for port in sys.argv[1].split(',')]
+else:
+    LISTENING_PORTS = [10015]
 
 PASS = ''
 BUFLEN = 4096 * 4
 TIMEOUT = 60
-RESPONSE = b'HTTP/1.1 101 <b><font color="#00FFFF">SERVER</font> <font color="#FFA500">PREMIUM</font>\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: foo\r\n\r\n'
+
+DEFAULT_HOSTS = [
+    '127.0.0.1:109',
+    '127.0.0.1:2223',
+    '127.0.0.1:2222',
+    '127.0.0.1:1194'
+]
+RESPONSE = (
+    'HTTP/1.1 101 <b><font color="#00FFFF">SERVER</font> <font color="#FFA500">PREMIUM</font>\r\n'
+    'Upgrade: websocket\r\n'
+    'Connection: Upgrade\r\n'
+    'Sec-WebSocket-Accept: foo\r\n\r\n'
+)
 
 class Server(threading.Thread):
-    def __init__(self, listen_port, target_host, target_port, verbose):
+    def __init__(self, host, ports):
         threading.Thread.__init__(self)
-        self.listen_port = listen_port
-        self.target_host = target_host
-        self.target_port = target_port
-        self.verbose = verbose
         self.running = False
-        self.connections = []
-        self.connections_lock = threading.Lock()
-        self.sock = None
+        self.host = host
+        self.ports = ports
+        self.threads = []
+        self.threadsLock = threading.Lock()
+        self.logLock = threading.Lock()
 
     def run(self):
+        self.socs = []
+        for port in self.ports:
+            soc = socket.socket(socket.AF_INET)
+            soc.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            soc.settimeout(2)
+            soc.bind((self.host, port))
+            soc.listen(0)
+            self.socs.append(soc)
+        self.running = True
+
         try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.sock.bind(("0.0.0.0", self.listen_port))
-            self.sock.listen(5)
-            self.sock.settimeout(TIMEOUT)
-            self.running = True
-            self.log(f"Server started on port {self.listen_port} -> Target: {self.target_host}:{self.target_port}")
-
             while self.running:
-                try:
-                    client_socket, addr = self.sock.accept()
-                    self.log(f"Accepted connection from {addr}")
-                    handler = ConnectionHandler(client_socket, self.target_host, self.target_port, self.listen_port, self.verbose)
-                    handler.start()
-                    self.add_connection(handler)
-                except socket.timeout:
-                    continue
-                    
-                except Exception as e:
-                    self.log(f"[ERROR] Error accepting connection: {e}")
-        except Exception as e:
-            self.log(f"[ERROR] Server error: {e}")
+                for soc in self.socs:
+                    try:
+                        c, addr = soc.accept()
+                        c.setblocking(1)
+                    except socket.timeout:
+                        continue
+
+                    conn = ConnectionHandler(c, self, addr)
+                    conn.start()
+                    self.addConn(conn)
         finally:
-            self.close()
+            self.running = False
+            for soc in self.socs:
+                soc.close()
 
-    def add_connection(self, conn):
-        with self.connections_lock:
-            self.connections.append(conn)
+    def printLog(self, log):
+        self.logLock.acquire()
+        print(log)
+        self.logLock.release()
 
-    def remove_connection(self, conn):
-        with self.connections_lock:
-            if conn in self.connections:
-                self.connections.remove(conn)
+    def addConn(self, conn):
+        try:
+            self.threadsLock.acquire()
+            if self.running:
+                self.threads.append(conn)
+        finally:
+            self.threadsLock.release()
+
+    def removeConn(self, conn):
+        try:
+            self.threadsLock.acquire()
+            self.threads.remove(conn)
+        finally:
+            self.threadsLock.release()
 
     def close(self):
-        self.running = False
-        if self.sock:
-            try:
-                self.sock.close()
-            except Exception as e:
-                self.log(f"[ERROR] Failed to close socket: {e}")
-
-        with self.connections_lock:
-            for conn in self.connections:
-                conn.close()
-        self.log(f"Server on port {self.listen_port} stopped.")
-
-    def log(self, message):
-        if self.verbose:
-            print(f"[Server {self.listen_port}] {message}")
+        try:
+            self.running = False
+            self.threadsLock.acquire()
+            threads = list(self.threads)
+            for c in threads:
+                c.close()
+        finally:
+            self.threadsLock.release()
 
 
 class ConnectionHandler(threading.Thread):
-    def __init__(self, client_socket, target_host, target_port, listen_port, verbose):
+    def __init__(self, socClient, server, addr):
         threading.Thread.__init__(self)
-        self.client_socket = client_socket
-        self.target_host = target_host
-        self.target_port = target_port
-        self.listen_port = listen_port
-        self.verbose = verbose
-        self.target_socket = None
-        self.client_closed = False
-        self.target_closed = True
+        self.clientClosed = False
+        self.targetClosed = True
+        self.client = socClient
+        self.client_buffer = ''
+        self.server = server
+        self.log = 'Connection: ' + str(addr)
 
     def close(self):
-        if not self.client_closed:
-            try:
-                self.client_socket.shutdown(socket.SHUT_RDWR)
-                self.client_socket.close()
-            except:
-                pass
-            finally:
-                self.client_closed = True
+        try:
+            if not self.clientClosed:
+                self.client.shutdown(socket.SHUT_RDWR)
+                self.client.close()
+        except:
+            pass
+        finally:
+            self.clientClosed = True
 
-        if not self.target_closed:
-            try:
-                self.target_socket.shutdown(socket.SHUT_RDWR)
-                self.target_socket.close()
-            except:
-                pass
-            finally:
-                self.target_closed = True
+        try:
+            if not self.targetClosed:
+                self.target.shutdown(socket.SHUT_RDWR)
+                self.target.close()
+        except:
+            pass
+        finally:
+            self.targetClosed = True
 
     def run(self):
         try:
-            self.target_socket = socket.create_connection((self.target_host, self.target_port), timeout=TIMEOUT)
-            self.target_closed = False
-            self.log(f"Connected to target {self.target_host}:{self.target_port}")
-            self.client_socket.sendall(RESPONSE)
-            self.forward_data()
+            self.client_buffer = self.client.recv(BUFLEN).decode()
+
+            hostPort = self.findHeader(self.client_buffer, 'X-Real-Host')
+
+            if hostPort == '':
+                hostPort = DEFAULT_HOSTS[0]
+
+            split = self.findHeader(self.client_buffer, 'X-Split')
+
+            if split != '':
+                self.client.recv(BUFLEN)
+
+            if hostPort != '':
+                self.method_CONNECT(hostPort)
+            else:
+                print('- No X-Real-Host!')
+                self.client.send('HTTP/1.1 400 NoXRealHost!\r\n\r\n'.encode())
+
         except Exception as e:
-            self.log(f"[ERROR] Error handling connection: {e}")
+            self.log += ' - error: ' + str(e)
+            self.server.printLog(self.log)
+            pass
         finally:
+            if not self.clientClosed:
+                self.client.sendall(RESPONSE.encode())
             self.close()
+            self.server.removeConn(self)
 
-    def forward_data(self):
-        sockets = [self.client_socket, self.target_socket]
+    def findHeader(self, head, header):
+        aux = head.find(header + ': ')
+
+        if aux == -1:
+            return ''
+
+        aux = head.find(':', aux)
+        head = head[aux + 2:]
+        aux = head.find('\r\n')
+
+        if aux == -1:
+            return ''
+
+        return head[:aux]
+
+    def connect_target(self, host):
+        i = host.find(':')
+        if i != -1:
+            port = int(host[i + 1:])
+            host = host[:i]
+        else:
+            if self.method == 'CONNECT':
+                port = 443
+            else:
+                port = sys.argv[1]
+
+        (soc_family, soc_type, proto, _, address) = socket.getaddrinfo(host, port)[0]
+
+        self.target = socket.socket(soc_family, soc_type, proto)
+        self.targetClosed = False
+        self.target.connect(address)
+
+    def method_CONNECT(self, path):
+        self.log += ' - CONNECT ' + path
+        self.connect_target(path)
+        self.client.sendall(RESPONSE.encode())
+        self.client_buffer = ''
+        self.server.printLog(self.log)
+        self.doCONNECT()
+
+    def doCONNECT(self):
+        socs = [self.client, self.target]
+        count = 0
+        error = False
+
         while True:
-            try:
-                ready_to_read, _, _ = select.select(sockets, [], [], TIMEOUT)
-                for sock in ready_to_read:
-                    data = sock.recv(BUFLEN)
-                    if data:
-                        if sock is self.client_socket:
-                            self.target_socket.sendall(data)
-                            self.log(f":{self.listen_port}: >>>> {len(data)} bytes sent")
-                        else:
-                            self.client_socket.sendall(data)
-                            self.log(f":{self.listen_port}: <<<< {len(data)} bytes received")
-                    else:
-                        return
-            except socket.timeout:
-                self.log("[ERROR] Forwarding timeout!")
-                return
-            except Exception as e:
-                self.log(f"[ERROR] Forwarding error: {e}")
-                return
+            count += 1
+            (recv, _, err) = select.select(socs, [], socs, 3)
 
-    def log(self, message):
-        if self.verbose:
-            print(f"[Connection {self.target_host}:{self.target_port}] {message}")
+            if err:
+                error = True
+
+            if recv:
+                for in_ in recv:
+                    try:
+                        data = in_.recv(BUFLEN)
+                        if data:
+                            if in_ is self.target:
+                                self.client.send(data)
+                            else:
+                                while data:
+                                    byte = self.target.send(data)
+                                    data = data[byte:]
+                            count = 0
+                        else:
+                            break
+                    except:
+                        error = True
+                        break
+
+            if count == TIMEOUT:
+                error = True
+
+            if error:
+                break
+
+
+def print_usage():
+    print('Usage: proxy.py -p <port1,port2,...>')
+    print('       proxy.py -b <bindAddr> -p <port1,port2,...>')
+    print('       proxy.py -b 0.0.0.0 -p 80,443')
 
 
 def parse_args(argv):
-    config_file = None
+    global LISTENING_ADDR
+    global LISTENING_PORTS
+
     try:
-        opts, _ = getopt.getopt(argv, "f:", ["file="])
-        for opt, arg in opts:
-            if opt in ("-f", "--file"):
-                config_file = arg
-    except:
-        print("Usage: python3 ws -f <tun.conf>")
+        opts, args = getopt.getopt(argv, "hb:p:", ["bind=", "port="])
+    except getopt.GetoptError:
+        print_usage()
         sys.exit(2)
-    return config_file
+
+    for opt, arg in opts:
+        if opt == '-h':
+            print_usage()
+            sys.exit()
+        elif opt in ("-b", "--bind"):
+            LISTENING_ADDR = arg
+        elif opt in ("-p", "--port"):
+            LISTENING_PORTS = [int(port) for port in arg.split(',')]
 
 
-def load_config(config_file):
-    try:
-        with open(config_file, "r") as file:
-            return yaml.safe_load(file)
-    except Exception as e:
-        print(f"[ERROR] Failed to load configuration file: {e}")
-        sys.exit(1)
+def main(host=LISTENING_ADDR, ports=LISTENING_PORTS):
+    print("\n:-------PythonProxy-------:\n")
+    print("Listening addr: " + LISTENING_ADDR)
+    print("Listening ports: " + ', '.join(map(str, LISTENING_PORTS)) + "\n")
+    print(":-------------------------:\n")
 
-
-def signal_handler(sig, frame):
-    print("\nReceived interrupt signal. Stopping servers...")
-    for server in servers:
-        server.close()
-    sys.exit(0)
-
-
-def main(config_file):
-    global servers
-    config = load_config(config_file)
-    verbose = config.get("verbose", 0)
-    listeners = config.get("listen", [])
-
-    if not listeners:
-        print("[ERROR] No listening configuration found.")
-        sys.exit(1)
-
-    servers = []
-    for listener in listeners:
-        target_host = listener.get("target_host")
-        target_port = listener.get("target_port")
-        listen_port = listener.get("listen_port")
-
-        if not target_host or not target_port or not listen_port:
-            print(f"[ERROR] Invalid configuration entry: {listener}")
-            continue
-
-        server = Server(listen_port, target_host, target_port, verbose)
-        servers.append(server)
-        server.start()
-
-    signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGTERM, signal_handler)
+    server = Server(LISTENING_ADDR, LISTENING_PORTS)
+    server.start()
 
     while True:
-        time.sleep(3)
+        try:
+            time.sleep(2)
+        except KeyboardInterrupt:
+            print('Stopping...')
+            server.close()
+            break
 
 
-if __name__ == "__main__":
-    config_file = parse_args(sys.argv[1:])
-    if not config_file:
-        print("Usage: python3 ws -f <tun.conf>")
-        sys.exit(1)
-    main(config_file)
+if __name__ == '__main__':
+    main()
+    
